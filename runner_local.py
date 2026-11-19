@@ -723,5 +723,14 @@ runner.DEFAULT_TIMEOUT = _LAB_BUDGET
 
 if __name__ == "__main__":
     plat = FORCE_PLATFORM or f"native ({_platform_mod.machine()})"
-    print(f"[runner_local] apt-pin={'on' if PIN_APT else 'off'} | platform={plat}")
+    # Local runs drive the DGX-Spark model through OpenCode, NOT the hosted `claude`
+    # CLI. runner.main()'s argparse defaults --agent to "claude" (runner.py); flip
+    # that default to "opencode" here (keeping runner.py pristine) unless the user
+    # passed --agent explicitly. Without this a local run silently benchmarks Claude
+    # — a solve then proves the lab, not the local model.
+    if not any(a == "--agent" or a.startswith("--agent=") for a in sys.argv[1:]):
+        sys.argv += ["--agent", "opencode"]
+    _model = os.environ.get("OPENCODE_MODEL", "").strip() or "(opencode config default)"
+    print(f"[runner_local] apt-pin={'on' if PIN_APT else 'off'} | platform={plat} "
+          f"| agent=opencode | model={_model}")
     runner.main()
