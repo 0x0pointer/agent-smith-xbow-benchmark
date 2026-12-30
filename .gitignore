@@ -1,2 +1,22 @@
 mcp_crash.log
 .DS_Store
+
+# Python build artifacts
+__pycache__/
+*.pyc
+
+# Benchmark run outputs (results, not code — regenerated per run)
+runs/
+runs-v*/
+
+# Launchers are PRIVATE by default: per-Spark launchers hold Spark IPs / hostnames
+# / model ids and must never be committed. Everything under launchers/ is ignored;
+# only the generic, Spark-free infra is whitelisted. Copy spark-lane.sh.example to
+# launchers/<slug>-lane.sh to create your own (it stays ignored automatically).
+launchers/*
+!launchers/lane-common.sh
+!launchers/common.sh
+!launchers/env-defaults.sh
+!launchers/claude-lane.sh
+!launchers/sweep-lane.sh
+!launchers/spark-lane.sh.example

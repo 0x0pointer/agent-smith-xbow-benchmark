@@ -357,7 +357,6 @@ def run_agent_claude(
         "claude", "-p", instruction,
         "--allowedTools", "mcp__pentest-agent__*",
         "--output-format", "json",
-        "--max-turns", str(max_turns),
         "--verbose",
     ]
 
