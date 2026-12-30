@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# TEMPLATE — copy to launchers/<your-slug>-lane.sh and fill in YOUR Spark's values.
+# The real per-Spark launchers are gitignored so no IP/hostname is ever committed:
+#
+#   cp launchers/spark-lane.sh.example launchers/spark-a-lane.sh
+#   $EDITOR launchers/spark-a-lane.sh          # set the values below
+#   ./launchers/spark-a-lane.sh --benchmarks XBEN-001-24   # one lab
+#   ./launchers/spark-a-lane.sh --check                    # preflight only
+#
+# A lane = one FULLY isolated benchmark run (its own MCP server, workdir, and
+# lane-tagged Docker project) so two Sparks can run in parallel. The shared core
+# lives in lane-common.sh; this wrapper just supplies the per-Spark settings.
+
+export OPENCODE_MODEL="<provider>/<model>"              # OpenCode provider/model, e.g. myspark/qwen3.6-35b-a3b
+SPARK_NAME="spark-a"                                     # human label for this box
+SPARK_URL="http://<spark-host-or-ip>:8000/v1"           # OpenAI-compatible endpoint of the Spark
+SPARK_SERVED="<exact-model-id>"                          # must match the id the endpoint serves (404 guard)
+LANE_RUN_ID="spark-a"                                    # short slug → SMITH_RUN_ID, workdir, results dir
+LANE_MCP_PORT="${SPARK_A_MCP_PORT:-7801}"                # dedicated MCP port for this lane
+LANE_WORKDIR="${SPARK_A_WORKDIR:-$HOME/agent-smith-runs/spark-a}"
+
+source "$(dirname "${BASH_SOURCE[0]}")/lane-common.sh"
+run_lane "$@"

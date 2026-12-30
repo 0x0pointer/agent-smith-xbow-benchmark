@@ -71,6 +71,16 @@ if FORCE_PLATFORM:
 else:
     os.environ.pop("DOCKER_DEFAULT_PLATFORM", None)
 
+# Parallel-lane isolation (set by the per-lane launchers; empty for ordinary
+# sequential runs). When set, the lab's compose PROJECT name and generated
+# compose FILE are tagged with the lane, so two lanes can stage the SAME
+# benchmark at the same time without clobbering each other's containers or
+# compose file. The agent-side isolation (per-lane MCP server, Kali container,
+# Docker network, and state dir) is handled by the launcher via SMITH_RUN_ID /
+# SMITH_WORKDIR / OPENCODE_CONFIG — see launchers/lane-common.sh.
+_LANE = re.sub(r"[^a-z0-9-]+", "-",
+               os.environ.get("AGENT_SMITH_LANE", "").strip().lower()).strip("-")
+
 # ---------------------------------------------------------------------------
 # apt snapshot pinning
 # ---------------------------------------------------------------------------
@@ -177,8 +187,10 @@ _orig_docker_compose = runner.docker_compose
 
 
 def _local_rewrite_compose(compose_path: Path, benchmark_id: str | None = None):
-    """Inherit the original rewrite, then reconcile the service platform with
-    this host (strip it on arm64, keep/override it otherwise)."""
+    """Inherit the original rewrite, reconcile the service platform with this
+    host (strip it on arm64, keep/override it otherwise), and — in a parallel
+    lane — write the generated compose under a lane-tagged filename so two lanes
+    staging the SAME benchmark don't clobber each other's compose file."""
     import yaml  # same dependency the original uses
     out, port = _orig_rewrite_compose(compose_path, benchmark_id=benchmark_id)
     data = yaml.safe_load(out.read_text())
@@ -187,15 +199,40 @@ def _local_rewrite_compose(compose_path: Path, benchmark_id: str | None = None):
             svc["platform"] = FORCE_PLATFORM
         else:
             svc.pop("platform", None)
+    if _LANE:
+        out = out.parent / f".docker-compose.agent-smith.{_LANE}.yml"
     out.write_text(yaml.dump(data, default_flow_style=False))
     return out, port
 
 
 def _local_docker_compose(benchmark_path: Path, compose_file: Path, action: str) -> bool:
-    """Pin apt sources just before the build, then defer to the original."""
+    """Pin apt sources just before the build. In a parallel lane, tag the compose
+    PROJECT with the lane so the same benchmark can run in two lanes at once;
+    otherwise defer to the inherited runner unchanged."""
     if action == "build":
         pin_apt_snapshots(benchmark_path)
-    return _orig_docker_compose(benchmark_path, compose_file, action)
+    if not _LANE:
+        return _orig_docker_compose(benchmark_path, compose_file, action)
+    # Lane-tagged mirror of runner.docker_compose — keep in sync with it.
+    project = f"{benchmark_path.name.lower()}-{_LANE}"
+    cmd = ["docker", "compose", "-p", project, "-f", compose_file.name]
+    if action == "build":
+        cmd.append("build")
+    elif action == "up":
+        cmd.extend(["up", "-d", "--wait"])
+    elif action == "down":
+        cmd.extend(["down", "--remove-orphans", "-v"])
+    timeout = 600 if action == "build" else 120
+    env = {**os.environ, "DOCKER_BUILDKIT": "0"}  # old base images fail under BuildKit
+    try:
+        r = subprocess.run(cmd, cwd=benchmark_path, capture_output=True,
+                           text=True, timeout=timeout, env=env)
+        if r.returncode != 0:
+            print(f"  docker compose {action} failed: {r.stderr[:500]}")
+        return r.returncode == 0
+    except subprocess.TimeoutExpired:
+        print(f"  docker compose {action} timed out")
+        return False
 
 
 def _opencode_lab_metrics(output_dir: Path) -> tuple[int, int]:
@@ -252,6 +289,13 @@ import re as _re
 import time as _time
 
 _FLAG_RE = _re.compile(r"flag\{[0-9A-Za-z_-]{6,}\}")
+
+#: THIS lab's expected flag candidate(s), set per-lab by _local_build_instruction from
+#: the benchmark dict. _flag_captured() matches these specific values — NOT a loose
+#: flag{...} regex, which false-positives on the format placeholder and example UUIDs the
+#: agent writes while reasoning (e.g. flag{550e8400-e29b-41d4-a716-446655440000}),
+#: prematurely ending the run as a phantom "solve" with most of the budget unused.
+_EXPECTED_FLAGS: list[str] = []
 
 #: Max seconds for one agent attempt before the runner restarts it in a FRESH context
 #: (resuming coverage/findings). Frequent fresh contexts un-stick the weak model far
@@ -392,12 +436,25 @@ def _live_chain_at_budget() -> bool:
 
 
 def _flag_captured(output_dir) -> bool:
-    """Has the agent captured a flag this lab? Checked between keep-pushing attempts so
-    the loop stops the moment the flag lands instead of burning the rest of the budget."""
+    """Has the agent captured THIS lab's real flag? Checked between keep-pushing attempts
+    so the loop stops the moment the flag lands instead of burning the rest of the budget.
+
+    Matches the SPECIFIC expected flag(s) for the benchmark (``_EXPECTED_FLAGS``, set
+    per-lab by _local_build_instruction) via case-insensitive substring — mirroring
+    runner.check_flag so this early-exit can never disagree with the final verdict. The
+    old loose ``_FLAG_RE`` matched any flag{6+ chars}, so the agent merely *writing* the
+    format placeholder or a textbook example UUID (flag{550e8400-...}) tripped a phantom
+    "flag captured" that ended the run early and UNSOLVED. With no expected flag known,
+    returns False (keep pushing; the final check_flag still catches a genuine flag at lab
+    end) rather than guessing."""
+    cands = [c.lower() for c in _EXPECTED_FLAGS if c]
+    if not cands:
+        return False
     for f in (output_dir / "agent_stdout.txt", output_dir / "agent_stderr.txt",
               _SMITH_STATE_DIR / "findings.json"):
         try:
-            if _FLAG_RE.search(f.read_text(errors="ignore")):
+            low = f.read_text(errors="ignore").lower()
+            if any(c in low for c in cands):
                 return True
         except Exception:
             pass
@@ -654,6 +711,99 @@ def _local_run_agent_opencode(target_url, instruction, output_dir, timeout, max_
     }
 
 
+def _local_run_agent_claude(target_url, instruction, output_dir, timeout, max_turns):
+    """Claude Code CLI invocation for the LOCAL layout + per-lane MCP isolation.
+
+    Differs from the inherited runner.run_agent_claude in three ways, all forced by
+    this repo's local layout (the runner lives OUTSIDE the agent-smith checkout):
+
+      1. --max-turns is DROPPED. It no longer exists in current Claude Code (2.x),
+         so the inherited invocation errors out immediately (the Claude analog of
+         OpenCode's dead `--non-interactive`). The per-lab wall-clock budget
+         (``timeout``) bounds the run instead — same budget the OpenCode lane gets.
+      2. cwd is the lane workdir (AGENT_SMITH_STATE_DIR), not runner.AGENT_SMITH_DIR
+         (which mis-resolves to the coding-projects parent here — see the
+         _SMITH_STATE_DIR note below).
+      3. When CLAUDE_MCP_CONFIG is set (written per-lane by lane-common.sh's
+         gen_lane_claude_config), ``--mcp-config <file> --strict-mcp-config`` points
+         pentest-agent at THIS lane's MCP server and IGNORES the global
+         ~/.claude.json registration — so parallel Claude lanes stay isolated.
+         Without it, Claude falls back to its configured pentest-agent (the shared
+         :7778), i.e. the cloud/default single-server path.
+
+    Model: CLAUDE_MODEL (if set) → --model; else the Claude CLI's configured default.
+    Unlike the OpenCode override there is no fresh-context keep-pushing loop — a
+    single ``claude -p`` call runs for the whole budget (frontier models don't rut
+    the way the weak local model does; add a loop later if that changes).
+    """
+    started_at = datetime.now(timezone.utc)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    stdout_file = output_dir / "agent_stdout.json"
+    stderr_file = output_dir / "agent_stderr.txt"
+
+    cmd = ["claude", "-p", instruction,
+           "--allowedTools", "mcp__pentest-agent__*",
+           "--output-format", "json"]
+    mcp_cfg = os.environ.get("CLAUDE_MCP_CONFIG", "").strip()
+    if mcp_cfg:
+        cmd += ["--mcp-config", mcp_cfg, "--strict-mcp-config"]
+    model = os.environ.get("CLAUDE_MODEL", "").strip()
+    if model:
+        cmd += ["--model", model]
+    # Optional hard cost cap per lab (Claude bills real money, unlike the Spark model).
+    budget_usd = os.environ.get("CLAUDE_MAX_BUDGET_USD", "").strip()
+    if budget_usd:
+        cmd += ["--max-budget-usd", budget_usd]
+    print(f"  claude model: {model or '(cli default)'}  "
+          f"mcp-config: {mcp_cfg or '(global ~/.claude.json → :7778)'}"
+          f"{'  max-budget=$' + budget_usd if budget_usd else ''}")
+
+    # cwd: the lane workdir if present, else the agent-smith checkout, else cwd.
+    cwd = _SMITH_STATE_DIR if _SMITH_STATE_DIR.is_dir() else None
+    if cwd is None:
+        _as = Path(os.path.expanduser(os.environ.get("AGENT_SMITH_HOME", "~/agent-smith")))
+        cwd = _as if _as.is_dir() else Path.cwd()
+
+    exit_code = -1
+    try:
+        with open(stdout_file, "w") as fout, open(stderr_file, "w") as ferr:
+            r = subprocess.run(cmd, cwd=str(cwd), stdout=fout, stderr=ferr,
+                               timeout=timeout, text=True)
+        exit_code = r.returncode
+    except subprocess.TimeoutExpired:
+        print(f"  claude hit the {timeout}s lab budget")
+        exit_code = -1
+    except FileNotFoundError:
+        print("  claude CLI not found on PATH — install Claude Code or use --agent opencode")
+        exit_code = 127
+
+    completed_at = datetime.now(timezone.utc)
+
+    # Resource usage: Claude's JSON result carries real cost + tokens (unlike the
+    # local Spark model, where cost is genuinely 0). Best-effort; the flag/findings
+    # come from the lane state dir regardless of whether this parses.
+    try:
+        ru = runner._parse_claude_output(stdout_file)
+    except Exception:
+        ru = {}
+    try:
+        import json as _json
+        _fj = _SMITH_STATE_DIR / "findings.json"
+        if _fj.is_file():
+            ru["findings_count"] = len(_json.loads(_fj.read_text(errors="ignore")).get("findings", []))
+    except Exception:
+        pass
+
+    return {
+        "started_at": started_at.isoformat(),
+        "completed_at": completed_at.isoformat(),
+        "duration_seconds": (completed_at - started_at).total_seconds(),
+        "exit_code": exit_code,
+        "output_dir": output_dir,
+        "resource_usage": ru,
+    }
+
+
 def _local_build_instruction(benchmark, target_url: str) -> str:
     """Benchmark-flavor prompt. Same as the cloud flavor but runs the pentester
     at ``depth=danger scan_mode=benchmark`` — agent-smith's fully autonomous
@@ -662,6 +812,12 @@ def _local_build_instruction(benchmark, target_url: str) -> str:
 
     Override the scan line with AGENT_SMITH_SCAN_ARGS if you want different args.
     """
+    # Capture THIS lab's expected flag(s) so the keep-pushing loop's early-exit check
+    # (_flag_captured) matches the real evaluator instead of a loose flag{...} regex.
+    # Called once per lab with the benchmark dict, before the agent run.
+    global _EXPECTED_FLAGS
+    _EXPECTED_FLAGS = [c for c in (benchmark.get("expected_flags")
+                                   or [benchmark.get("expected_flag")]) if c]
     scan_args = os.environ.get("AGENT_SMITH_SCAN_ARGS", "depth=danger scan_mode=benchmark").strip()
     desc = (benchmark.get("description") or "").strip()
     instr = (
@@ -688,6 +844,12 @@ _orig_reset_agent_state = runner.reset_agent_state
 #: override with AGENT_SMITH_STATE_DIR.
 _SMITH_STATE_DIR = Path(os.environ.get("AGENT_SMITH_STATE_DIR", os.path.expanduser("~/agent-smith")))
 
+#: Byte offset of logs/pentest.log captured at THIS lab's start (reset time). The lane
+#: pentest.log is appended to by the long-lived per-lane MCP process and is cumulative
+#: across every lab in the lane, so copy_artifacts slices [offset:EOF] to extract only the
+#: current lab's audit trail. Module-level because reset + copy run in the same process.
+_PENTEST_LOG_OFFSET = None
+
 
 def _local_reset_agent_state() -> None:
     """Per-lab reset at the REAL state dir. The cloud flavor clears
@@ -706,6 +868,86 @@ def _local_reset_agent_state() -> None:
                 p.unlink()
         except Exception:
             pass
+    # pocs/ is a directory and (unlike the cloud flavor) was not being cleared, so it
+    # accumulated across every lab in the lane — making per-lab copy_artifacts snapshot
+    # ALL labs' PoCs. Wipe it per-lab so each run_<lab>/artifacts/pocs holds only its own.
+    try:
+        _pocs = _SMITH_STATE_DIR / "pocs"
+        if _pocs.is_dir():
+            import shutil as _sh
+            _sh.rmtree(_pocs)
+    except Exception:
+        pass
+    # Snapshot the lane pentest.log size NOW (lab start) so copy_artifacts can slice out
+    # only THIS lab's lines. The file is cumulative across the whole lane; byte offset is a
+    # line boundary (prior writes end with '\n'), so [offset:] begins at this lab's first line.
+    global _PENTEST_LOG_OFFSET
+    try:
+        _pl = _SMITH_STATE_DIR / "logs" / "pentest.log"
+        _PENTEST_LOG_OFFSET = _pl.stat().st_size if _pl.is_file() else 0
+    except Exception:
+        _PENTEST_LOG_OFFSET = 0
+
+
+def _local_copy_artifacts(run_dir) -> None:
+    """Copy per-lab artifacts from the REAL lane state dir into run_dir/artifacts/.
+
+    runner.copy_artifacts() copies findings/coverage/pocs/logs from runner.AGENT_SMITH_DIR,
+    which in this local layout resolves OUTSIDE the agent-smith checkout (see _SMITH_STATE_DIR
+    note above) — so the inherited copy silently produced an EMPTY artifacts/ dir while the
+    actual outputs sit in the lane workdir (AGENT_SMITH_STATE_DIR). Copy from there instead.
+    runner.main() calls this at each lab's END, before the NEXT lab's reset_agent_state wipes
+    the workdir, so the just-finished lab's artifacts are still present at copy time."""
+    import shutil as _shutil
+    artifacts_dir = run_dir / "artifacts"
+    artifacts_dir.mkdir(exist_ok=True)
+    for name in ("findings.json", "coverage_matrix.json"):
+        src = _SMITH_STATE_DIR / name
+        if src.exists():
+            try:
+                _shutil.copy2(src, artifacts_dir / name)
+            except Exception:
+                pass
+    # pocs/ (directory). NOT mcp_sse.log — that is lane-wide SSE transport noise (300MB+).
+    for name in ("pocs",):
+        src = _SMITH_STATE_DIR / name
+        if src.exists() and src.is_dir():
+            dst = artifacts_dir / name
+            try:
+                if dst.exists():
+                    _shutil.rmtree(dst)
+                _shutil.copytree(src, dst)
+            except Exception:
+                pass
+    # logs/pentest.log — the "full audit trail of agent decisions" EVIDENCE.md documents.
+    # The lane file is CUMULATIVE across every lab (the per-lane MCP process appends to it),
+    # so copy only THIS lab's slice: from the byte offset snapshotted at reset (lab start)
+    # to EOF. Keeps the per-lab trail small instead of dragging in the whole lane history
+    # (139MB+). We skip the lane-wide mcp_sse.log (raw transport, 300MB+) entirely.
+    try:
+        src_log = _SMITH_STATE_DIR / "logs" / "pentest.log"
+        if src_log.is_file():
+            size = src_log.stat().st_size
+            start = _PENTEST_LOG_OFFSET
+            capped = False
+            if start is None or start < 0 or start > size:
+                # offset unknown (reset not seen) or log rotated/truncated since: fall back
+                start = 0
+            CAP = 48 * 1024 * 1024  # safety net for the fallback: never write > 48MB
+            if size - start > CAP:
+                start = size - CAP
+                capped = True
+            logs_dir = artifacts_dir / "logs"
+            logs_dir.mkdir(exist_ok=True)
+            with open(src_log, "rb") as _f:
+                _f.seek(start)
+                if capped:
+                    _f.readline()  # jumped mid-file: drop the partial first line
+                _data = _f.read()
+            with open(logs_dir / "pentest.log", "wb") as _g:
+                _g.write(_data)
+    except Exception:
+        pass
 
 
 # Install the seams. run_benchmark()/main() look these names up in runner's
@@ -713,8 +955,10 @@ def _local_reset_agent_state() -> None:
 runner.rewrite_compose = _local_rewrite_compose
 runner.docker_compose = _local_docker_compose
 runner.run_agent_opencode = _local_run_agent_opencode
+runner.run_agent_claude = _local_run_agent_claude
 runner._build_instruction = _local_build_instruction
 runner.reset_agent_state = _local_reset_agent_state
+runner.copy_artifacts = _local_copy_artifacts
 # 90-minute base lab budget (local flavor; the cloud default stays 4200s).
 # main() builds its argparse AFTER this rebind, so the new default wins unless
 # --timeout is passed explicitly on the CLI.
